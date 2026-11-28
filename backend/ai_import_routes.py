@@ -181,6 +181,19 @@ def _existing_keys(mes_fiscal: str) -> set:
     }
 
 
+def _concept_key(concepto: str) -> str:
+    return " ".join((concepto or "").lower().split())
+
+
+def _existing_keys_concept(mes_fiscal: str) -> set:
+    """Claves (importe, fecha, concepto) del mes: para apuntes llevados al día 1 del mes activo,
+    donde coinciden muchos en la misma fecha y el importe solo no basta para ver duplicados."""
+    return {
+        (round(e.importe, 2), e.fecha_real.isoformat(), _concept_key(e.concepto))
+        for e in db.get_ledger_by_month(mes_fiscal)
+    }
+
+
 @router.post("/import/preview", response_model=ImportPreviewResponse)
 async def import_preview(files: List[UploadFile] = File(...)) -> ImportPreviewResponse:
     """Parsea un fichero bancario, clasifica con IA y marca duplicados."""
@@ -230,6 +243,7 @@ def import_commit(req: ImportCommitRequest) -> ImportCommitResponse:
     duplicates = 0
     keys_cache: dict[str, set] = {}  # mes_fiscal → claves ya en el ledger
     batch_keys: set = set()          # evita duplicados dentro del propio lote
+    a_mes_abierto = bl.ajustador_mes_abierto()
 
     for item in req.entries:
         try:
@@ -246,16 +260,32 @@ def import_commit(req: ImportCommitRequest) -> ImportCommitResponse:
         except ValueError:
             skipped += 1
             continue
+        # Apuntes de la bandeja (Notion/LifeDeck) de un mes ya cerrado → día 1 del mes activo.
+        # Los extractos de banco no: lo de un mes cerrado ya está contabilizado.
+        movido = False
+        if item.notion_id:
+            ajustada = a_mes_abierto(fecha)
+            movido = ajustada != fecha
+            fecha = ajustada
         mes_fiscal = bl.calcular_mes_fiscal(fecha)
         if db.is_mes_cerrado(mes_fiscal):
             skipped += 1
             continue
 
-        # Duplicado: mismo importe y misma fecha ya guardados (o repetidos en el lote).
-        key = (round(abs(item.importe), 2), fecha.isoformat())
-        if mes_fiscal not in keys_cache:
-            keys_cache[mes_fiscal] = _existing_keys(mes_fiscal)
-        if key in keys_cache[mes_fiscal] or key in batch_keys:
+        # Duplicado: mismo importe y misma fecha ya guardados (o repetidos en el lote). Si la fecha
+        # se movió al día 1, también el concepto: dos cafés de 1,50 € de días distintos no son el mismo.
+        concepto_final = item.concepto or item.concepto_original
+        if movido:
+            key = (round(abs(item.importe), 2), fecha.isoformat(), _concept_key(concepto_final))
+            cache_id = f"{mes_fiscal}|c"
+            if cache_id not in keys_cache:
+                keys_cache[cache_id] = _existing_keys_concept(mes_fiscal)
+        else:
+            key = (round(abs(item.importe), 2), fecha.isoformat())
+            cache_id = mes_fiscal
+            if cache_id not in keys_cache:
+                keys_cache[cache_id] = _existing_keys(mes_fiscal)
+        if key in keys_cache[cache_id] or key in batch_keys:
             duplicates += 1
             # LifeDeck: ya está en el ledger → se marca importado para que no vuelva a la bandeja.
             if item.notion_id:
@@ -273,7 +303,7 @@ def import_commit(req: ImportCommitRequest) -> ImportCommitResponse:
         to_insert.append(LedgerEntry(
             id=None, fecha_real=fecha, fecha_contable=fecha,
             mes_fiscal=bl.calcular_mes_fiscal(fecha), tipo_movimiento=tipo,
-            categoria_id=cat.id, concepto=item.concepto or item.concepto_original,
+            categoria_id=cat.id, concepto=concepto_final,
             importe=abs(item.importe), relevancia_code=rel, flag_liquidez=False,
         ))
         if item.notion_id:
@@ -446,14 +476,27 @@ def notion_preview() -> ImportPreviewResponse:
     tipo_mapping = np._build_tipo_mapping(config)
     llm_on = bool(config.get("llm", {}).get("enabled", False))
     t0 = time.monotonic()
+    # Un apunte con fecha de un mes ya cerrado (p. ej. tras el cierre al cobrar la nómina) se
+    # propone el día 1 del mes activo en vez de descartarse al importar.
+    a_mes_abierto = bl.ajustador_mes_abierto()
+    activo = bl.primer_mes_abierto()
+    existing_concept = _existing_keys_concept(activo)
 
     def classify(it: dict) -> ImportEntry:
         fecha = it.get("fecha")
+        movido = False
+        if isinstance(fecha, date):
+            ajustada = a_mes_abierto(fecha)
+            movido = ajustada != fecha
+            fecha = ajustada
         fecha_str = fecha.isoformat() if hasattr(fecha, "isoformat") else str(fecha or "")
         importe = abs(float(it.get("importe", 0)))
-        dup = (round(importe, 2), fecha_str) in existing
-
         concepto = str(it.get("concepto", ""))
+        if movido:
+            dup = (round(importe, 2), fecha_str, _concept_key(concepto)) in existing_concept
+        else:
+            dup = (round(importe, 2), fecha_str) in existing
+
         cat_hint = it.get("categoria") or ""
         tipo_enum = np.map_tipo_movimiento(str(it.get("tipo", "")), tipo_mapping=tipo_mapping)
         tipo = tipo_enum.value

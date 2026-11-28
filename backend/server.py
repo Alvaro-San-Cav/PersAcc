@@ -390,6 +390,9 @@ def closing_execute(req: ClosingPreviewRequest) -> ClosingExecuteResponse:
     except ValueError as exc:
         raise HTTPException(409, str(exc))
 
+    # LifeDeck: el mes cerrado queda CERRADO y el nuevo mes activo (nómina incluida) aparece ya.
+    _lifedeck_soon()
+
     return ClosingExecuteResponse(
         mes_cerrado=snapshot.mes_cierre,
         mes_siguiente=_mes_siguiente(req.mes_fiscal),

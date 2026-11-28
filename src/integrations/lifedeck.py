@@ -173,9 +173,16 @@ class LifeDeckClient:
 
 
 def _current_month() -> str:
+    """Mes fiscal activo (el siguiente al último cierre), no el natural: el mes se cierra al cobrar
+    la nómina, así que a final de mes los gastos ya van al siguiente."""
     from src import business_logic as bl
 
-    return bl.calcular_mes_fiscal(date.today())
+    return bl.primer_mes_abierto()
+
+
+def _previous_month(mes: str) -> str:
+    y, m = map(int, mes.split("-"))
+    return f"{y-1}-12" if m == 1 else f"{y}-{m-1:02d}"
 
 
 def build_snapshot(mes_fiscal: str) -> Dict[str, Any]:
@@ -204,9 +211,90 @@ def build_snapshot(mes_fiscal: str) -> Dict[str, Any]:
         "por_categoria": [{"nombre": n[:100], "importe": round(v, 2)} for n, v in top],
         "por_relevancia": {k: round(float(relevancia.get(k, 0.0)), 2) for k in ("NE", "LI", "SUP", "TON")},
         "estado": "CERRADO" if db.is_mes_cerrado(mes_fiscal) else "ABIERTO",
+        # Mes fiscal activo en PersAcc: LifeDeck lo usa para fechar los apuntes nuevos (día 1 si va
+        # por delante del mes natural, tras cerrar al cobrar la nómina).
+        "mes_activo": _current_month(),
+        **build_pace(mes_fiscal, kpis),
         "generado_en": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "movimientos": build_movements(ledger, cat_name),
     }
+
+
+def build_pace(mes_fiscal: str, kpis: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Datos para el «ritmo hasta la nómina» de LifeDeck:
+      saldo_inicio, saldo_cuenta (efectivo estimado, como el panel de PersAcc),
+      inicio_nomina: día real en que se cerró el mes anterior (= cobro de la nómina), si se sabe,
+      proxima_nomina: estimación del próximo cobro (día mediano de los últimos cierres, dentro de este mes).
+    """
+    from datetime import timedelta
+    from statistics import median
+
+    from src import database as db
+
+    out: Dict[str, Any] = {}
+    cierre = db.get_cierre_mes(mes_fiscal)
+    saldo_inicio = float(cierre.saldo_inicio) if cierre else 0.0
+    out["saldo_inicio"] = round(saldo_inicio, 2)
+    out["saldo_cuenta"] = round(
+        saldo_inicio + float(kpis.get("balance_mes", 0.0)) - float(kpis.get("total_inversion", 0.0)), 2
+    )
+
+    cerrados = [c for c in db.get_all_meses_fiscales_cerrados() if c.fecha_cierre]
+    prev = next((c for c in cerrados if c.mes_fiscal == _previous_month(mes_fiscal)), None)
+    if prev:
+        out["inicio_nomina"] = prev.fecha_cierre.date().isoformat()
+    # El cierre de un mes cae alrededor del cambio de mes (del 27 al 2): se mide como desfase en días
+    # respecto al día 1 del mes siguiente (27-nov → −4, 2-dic → +1); la mediana de los últimos da
+    # el próximo cobro. El día del mes a secas no vale (mediana de 31 y 2 = 16).
+    def _inicio_siguiente(mes: str) -> date:
+        y, m = map(int, mes_siguiente_str(mes).split("-"))
+        return date(y, m, 1)
+
+    desfases = [
+        (c.fecha_cierre.date() - _inicio_siguiente(c.mes_fiscal)).days
+        for c in sorted(cerrados, key=lambda c: c.mes_fiscal)[-6:]
+    ]
+    desfases = [d for d in desfases if -15 <= d <= 15]  # cierres atrasados semanas no cuentan
+    if desfases:
+        out["proxima_nomina"] = (_inicio_siguiente(mes_fiscal) + timedelta(days=int(round(median(desfases))))).isoformat()
+    return out
+
+
+def mes_siguiente_str(mes: str) -> str:
+    y, m = map(int, mes.split("-"))
+    return f"{y+1}-01" if m == 12 else f"{y}-{m+1:02d}"
+
+
+#: Meses cerrados antiguos que se suben una vez para el histórico de LifeDeck.
+HISTORY_MONTHS = 24
+HISTORY_BATCH = 6
+
+
+def push_history(client: "LifeDeckClient") -> int:
+    """
+    Sube (una sola vez) los resúmenes de los meses ya cerrados que LifeDeck aún no tiene, para su
+    histórico. Un mes cerrado no cambia, así que se apunta en la config y no se repite. Como mucho
+    HISTORY_BATCH por sincronización: el resto, en las siguientes.
+    """
+    from src import config as cfg
+    from src import database as db
+
+    hechos = set(cfg.get_config_value("lifedeck.history_pushed", []) or [])
+    cerrados = sorted((c.mes_fiscal for c in db.get_all_meses_fiscales_cerrados()), reverse=True)[:HISTORY_MONTHS]
+    pendientes = [m for m in cerrados if m not in hechos][:HISTORY_BATCH]
+    subidos = 0
+    for mes in pendientes:
+        try:
+            client.push_snapshot(mes)
+        except LifeDeckError as exc:
+            logger.info("Histórico %s no subido: %s", mes, exc)
+            break
+        hechos.add(mes)
+        subidos += 1
+    if subidos:
+        cfg.set_config_value("lifedeck.history_pushed", sorted(hechos))
+    return subidos
 
 
 MAX_MOVEMENTS = 400
@@ -304,6 +392,20 @@ def sync_summary(mes_fiscal: Optional[str] = None) -> Dict[str, Any]:
     client = get_lifedeck_client()
     categories = client.push_categories()
     month = client.push_snapshot(mes_fiscal)
+    if mes_fiscal is None:
+        # El mes recién cerrado también: así LifeDeck lo ve como CERRADO con sus cifras finales.
+        from src import database as db
+
+        prev = _previous_month(month)
+        if db.is_mes_cerrado(prev):
+            try:
+                client.push_snapshot(prev)
+            except LifeDeckError as exc:
+                logger.info("Resumen del mes cerrado %s no subido: %s", prev, exc)
+        try:
+            push_history(client)
+        except Exception as exc:  # noqa: BLE001 — el histórico nunca rompe la sincronización
+            logger.info("Histórico para LifeDeck omitido: %s", exc)
     try:
         hints = client.push_hints()
     except LifeDeckError as exc:  # LifeDeck antiguo sin op=hints: no rompe el resto

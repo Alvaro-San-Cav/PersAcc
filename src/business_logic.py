@@ -100,6 +100,46 @@ def calcular_mes_fiscal(fecha_contable: date) -> str:
     return fecha_contable.strftime("%Y-%m")
 
 
+def mes_siguiente(mes_fiscal: str) -> str:
+    """'2026-11' → '2026-12'; '2026-12' → '2027-01'."""
+    y, m = map(int, mes_fiscal.split("-"))
+    return f"{y+1}-01" if m == 12 else f"{y}-{m+1:02d}"
+
+
+def primer_mes_abierto(hoy: Optional[date] = None) -> str:
+    """
+    Mes fiscal activo: el siguiente al último cerrado, o el mes natural si nunca se cerró ninguno.
+    El cierre se hace al cobrar la nómina, así que a final de mes el activo ya es el siguiente.
+    Mismo criterio que backend/server.py:_primer_mes_abierto.
+    """
+    from src import database as db
+
+    cerrados = db.get_all_meses_fiscales_cerrados()
+    if cerrados:
+        return mes_siguiente(sorted(c.mes_fiscal for c in cerrados)[-1])
+    return (hoy or date.today()).strftime("%Y-%m")
+
+
+def ajustador_mes_abierto():
+    """
+    Devuelve f(fecha) → fecha con la que se apunta un movimiento que llega de la bandeja: la real si
+    su mes sigue abierto; si su mes ya está cerrado y el activo es posterior, el día 1 del mes activo
+    (lo mismo que propone el alta manual de PersAcc tras el cierre). Lee los cierres una sola vez.
+    """
+    from src import database as db
+
+    cerrados = {c.mes_fiscal for c in db.get_all_meses_fiscales_cerrados()}
+    activo = primer_mes_abierto()
+    y, m = map(int, activo.split("-"))
+    inicio_activo = date(y, m, 1)
+
+    def ajustar(fecha: date) -> date:
+        mes = calcular_mes_fiscal(fecha)
+        return inicio_activo if (mes in cerrados and activo > mes) else fecha
+
+    return ajustar
+
+
 # ============================================================================
 # CALCULADORA DE KPIs (Sanitizada)
 # ============================================================================
